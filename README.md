@@ -79,7 +79,7 @@ uv run python scripts/eval_rag.py --cases data/evals/cases.jsonl --out data/eval
 | `scripts/eval_rag.py`、`scripts/estimate_cost.py` | 評価と費用の試算（新規） |
 
 直接の依存に [boto3](https://github.com/boto/boto3)（Apache License 2.0）を足しました。あわせて入る botocore と s3transfer も
-Apache License 2.0、jmespath は MIT License、python-dateutil は Apache License 2.0 と BSD 3-Clause License です。
+Apache License 2.0、jmespath は MIT License、python-dateutil は BSD 3-Clause License です。
 
 ### 5. 特に評価してほしいポイント
 
