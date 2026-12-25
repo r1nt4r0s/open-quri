@@ -4,10 +4,93 @@
 
 ライセンスは [Apache License 2.0](LICENSE) です。
 
+## 最終課題での取り組み
+
+### 1. 選んだテーマと内容
+
+テーマは **RAG の最適化** です。受講生が「第3回の宿題の実装では何を作りますか？」と尋ねたとき、目当ての回の教材を見つけ、
+引用を付けて答えられるようにしました。
+
+元の実装に講座の教材を読ませて質問を採点したところ、失敗の多くは回答の書き方ではなく検索にありました。教材の本文には
+「第3回」と書かれていないことが多く、本文だけを探すと、別の回の振り返りや、引用に出せない非表示の教材が上位を占めます。
+そこで、プロンプトやモデルではなく検索の並べ方を直しました。
+
+### 2. 改善・追加した機能
+
+| 機能 | 内容 |
+|------|------|
+| キーワード検索の並べ方 | 資料名とも照合し、珍しい語が一致した教材ほど上に並べる |
+| ベクトル検索の並べ方 | 質問と資料名の「第N回」が一致した教材を優先し、同じブロックの重複を 1 件にまとめる |
+| 非表示の教材の扱い | 表示できる教材が足りているときは、非表示の教材を 1 件までにする |
+| 応答キャッシュ | 同じ質問に、LLM を呼ばず前の回答を返す（既定は無効）。引用の付かなかった回答と、会話の続きの質問は対象外 |
+| Amazon Bedrock 対応 | 回答は Nova などのモデル、埋め込みは Titan Text Embeddings V2 で動かせる |
+| 評価と費用の試算 | 同じ質問で変更の前後を採点する `eval_rag.py` と、測ったトークン数から費用を出す `estimate_cost.py` |
+
+#### 効果
+
+26 問を変更の前後で 2 周ずつ、のべ 52 回ずつ答えさせて比べました。採点は LLM を使わず、必要な語と引用の有無だけで決めています。
+
+| 指標（2 周の合計） | 変更前 | 変更後 |
+|------|------|------|
+| 必要な語がそろった回答 | 47 / 52 | 52 / 52 |
+| 期待した資料が検索で見つかった | 45 / 50 | 50 / 50 |
+| 期待した資料を引用した | 43 / 50 | 49 / 50 |
+| 1 問あたりの検索回数（平均） | 1.8 | 1.2 |
+| 1 問あたりの入力トークン（平均） | 13,741 | 8,121（41% 減） |
+| 応答時間の中央値（1 周目 / 2 周目） | 3.1 秒 / 4.5 秒 | 5.3 秒 / 4.3 秒 |
+
+- 応答時間は改善していません。1 周目は変更後が遅く、変更前後を交互に流した 2 周目はほぼ同じでした。検索そのものは
+  変更前後とも約 50 ミリ秒で、大半は LLM の待ち時間です
+- 応答キャッシュを有効にすると、画面で同じ質問を送ったときの表示が 5.0 秒から 0.2 秒になりました（1 回の実測）
+- 100 万問あたりの LLM の費用は、Nova Lite の単価（100 万トークンあたり入力 0.06 ドル・出力 0.24 ドル、2026 年 12 月、
+  us-east-1）で約 896 ドルから約 555 ドルに下がる計算です。トークン数は下の条件で測ったもので、Nova での実測ではありません
+
+結果を読むときの注意:
+
+- 回答は Gemini（`gemini-3.5-flash-lite`）、埋め込みは `gemini-embedding-001` で測りました。Bedrock は API を差し替えたテストだけで、
+  実際の API ではまだ確かめていません
+- 教材索引は、講座の教材のテキストから自分で作ったものです（348 ブロック）
+- 26 問のうち 12 問は確認用に分けましたが、検索の調整中に結果を見ています。初めて見る質問でも同じだけ良くなるとは限りません
+
+### 3. 起動手順
+
+[起動](#起動)の手順のままで動きます。既存の設定や教材索引も、そのまま使えます。変更点は次の 2 つです。
+
+- **Amazon Bedrock で動かす場合**: 設定を変え、教材索引を Titan の埋め込みで作り直します。手順は
+  [`apps/demo-api/README.md` の「Amazon Bedrock で動かす」](apps/demo-api/README.md#amazon-bedrock-で動かす)にあります
+- **応答キャッシュを使う場合**: `apps/demo-api/.env` に `RESPONSE_CACHE_MAX_ENTRIES=1000` のように残す件数を書きます
+
+同じ評価を試すには、質問のファイルを用意して次を実行します（ファイルの書き方は `eval_rag.py` の先頭にあります）。
+
+```bash
+cd apps/demo-api
+uv run python scripts/eval_rag.py --cases data/evals/cases.jsonl --out data/evals/after
+```
+
+### 4. 元の open-quri からの主な変更点
+
+変更は `apps/demo-api` に収まっています。画面（learning-app）とチャットエンジン（chat-core）は変えていません。
+
+| ファイル（`apps/demo-api/` の下） | 変更 |
+|------|------|
+| `src/infrastructure/retrieval/sqlite_retriever.py` | 検索の並べ方 |
+| `src/infrastructure/response_cache.py` | 応答キャッシュ（新規） |
+| `src/infrastructure/llm_provider.py`、`embeddings.py` | Bedrock 対応 |
+| `scripts/eval_rag.py`、`scripts/estimate_cost.py` | 評価と費用の試算（新規） |
+
+直接の依存に [boto3](https://github.com/boto/boto3)（Apache License 2.0）を足しました。あわせて入る botocore と s3transfer も
+Apache License 2.0、jmespath は MIT License、python-dateutil は Apache License 2.0 と BSD 3-Clause License です。
+
+### 5. 特に評価してほしいポイント
+
+- **失敗の原因を分けてから直したこと**: 検索・回答・引用を別々に採点し、検索の失敗だと確かめてから、検索だけを直しました
+- **作り直しなしで効くこと**: 検索のときの並べ方だけを変えたので、いまある教材索引のままで効果が出ます
+- **効かなかった結果も残したこと**: 応答時間が改善しなかったことと、評価の限界も上に書きました
+
 ## いま動かせるもの
 
 1. **モックモード**: 受講者向け SPA **learning-app** を MSW のモックだけで単体起動。バックエンド・LLM の API キー・認証（Auth0）はいずれも不要
-2. **RAG agent モード**: 単体で動く RAG agent（`apps/demo-api`）に learning-app を接続し、教材のローカル検索つきチャットを体験。必要なのは各自の OpenAI API キー、または Gemini API キー（Google AI Studio の無料枠でよい）のどちらか 1 つのみ
+2. **RAG agent モード**: 単体で動く RAG agent（`apps/demo-api`）に learning-app を接続し、教材のローカル検索つきチャットを体験。必要なのは各自の OpenAI API キー、Gemini API キー（Google AI Studio の無料枠でよい）、AWS の認証情報（Amazon Bedrock）のどれか 1 つのみ
 
 ```
 apps/
@@ -31,7 +114,7 @@ packages/
 
 - Node.js 24（`.nvmrc` 参照）
 - pnpm 10（`packageManager` でピン留め済み）
-- （demo-api モードのみ）[uv](https://docs.astral.sh/uv/) 0.12.10 以降と、OpenAI API キーか Gemini API キーのどちらか
+- （demo-api モードのみ）[uv](https://docs.astral.sh/uv/) 0.12.10 以降と、OpenAI API キー・Gemini API キー・AWS の認証情報（Amazon Bedrock）のどれか
 
 ## 起動
 
