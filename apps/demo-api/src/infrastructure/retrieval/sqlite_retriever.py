@@ -1,21 +1,25 @@
 """index.sqlite に対するローカル検索（Retriever 実装）
 
-matsuolab/quri の検索ツールの挙動仕様を sqlite で再現する:
+matsuolab/quri の検索ツールの挙動仕様をもとに、並べ方を変えている:
 
-- keyword 検索: `PostgresKeywordSearchTool` の ILIKE 検索を LIKE で再現。
-  トークン OR マッチ + ヒット数降順、score は 1.0 固定。
-- vector 検索: `S3VectorsMaterialSearchTool` を総当たりコサイン類似度で再現。
-  チャンク一致をブロック全文に展開する（Small-to-Big）。
-- visible フィルタは検索層では行わない（出典表示の境界はエンジン側。
-  matsuolab/quri の infra/CLAUDE.md "Chat RAG: visible Semantics" 参照）。
+- keyword 検索: トークン OR マッチ、score は 1.0 固定（`PostgresKeywordSearchTool` と同じ）。
+  並び順は一致した語の数ではなく、語の珍しさの合計で決め、資料名の一致も数える。
+  教材の本文には回の番号が書かれていないことが多く、本文だけでは目当ての回を選べないため。
+- vector 検索: 総当たりコサイン類似度。チャンク一致をブロック全文に展開し（Small-to-Big）、
+  同じブロックは 1 件にまとめる。
+- visible でない教材は結果から除かず、件数を抑える（`_select_blocks`）。出典表示の境界は
+  エンジン側（matsuolab/quri の infra/CLAUDE.md "Chat RAG: visible Semantics" 参照）。
 - scope ヒット 0 件でも scope なしで再検索しない（認可境界を越えた漏洩を防ぐポリシー）。
 """
 
 import asyncio
 import logging
+import math
+import re
 import shlex
 import sqlite3
 from array import array
+from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
 
@@ -27,11 +31,21 @@ logger = logging.getLogger(__name__)
 
 _MAX_WORDS = 8
 
+# 資料名に一致した語は、本文に 1 回出てくるだけの語より、教材を選ぶ手がかりとして強い
+_TITLE_WEIGHT = 2.0
+
+# 表示できる教材が足りているときに、結果に残す非表示の教材（文字起こしなど）の件数。
+# 引用に出せない教材に枠を使わせず、そこにしか答えがない質問のために 1 件は残す
+_MAX_HIDDEN_BLOCKS = 1
+
+_LECTURE_NUMBER = re.compile(r"(第\s*\d+\s*回)")
+
 
 def _tokenize(query: str) -> list[str]:
-    """クエリ文字列をトークンに分解する（matsuolab/quri の keyword_search_tool と同一）。
+    """クエリ文字列をトークンに分解する。
 
-    ダブルクォートで囲まれた部分はフレーズとして保持する。
+    ダブルクォートで囲まれた部分はフレーズとして保持する。「第5回宿題」のように回の番号と
+    つながった語は、資料名の書き方（「第5回_宿題」など）によらず一致するよう番号の前後で分ける。
     不正なクォートの場合は素朴な空白分割にフォールバックする。
     """
     lex = shlex.shlex(query, posix=True)
@@ -42,7 +56,8 @@ def _tokenize(query: str) -> list[str]:
         raw = list(lex)
     except ValueError:
         raw = query.split()
-    return list(dict.fromkeys(t for t in raw if t))[:_MAX_WORDS]
+    tokens = [part.strip() for t in raw for part in _LECTURE_NUMBER.split(t)]
+    return list(dict.fromkeys(t for t in tokens if t))[:_MAX_WORDS]
 
 
 def _escape_like(token: str) -> str:
@@ -111,8 +126,33 @@ def _row_to_block(
     )
 
 
+def _select_blocks(ranked: Iterable[RetrievedBlock], top_k: int) -> list[RetrievedBlock]:
+    """順位の高い順に top_k 件を選ぶ。同じブロックは 1 件にまとめ、非表示の教材は件数を抑える。
+
+    表示できる教材だけで足りなければ、抑えた非表示の教材で残りの枠を埋める。
+    """
+    selected: list[tuple[int, RetrievedBlock]] = []
+    held_back: list[tuple[int, RetrievedBlock]] = []
+    seen: set[UUID] = set()
+    hidden_count = 0
+    for rank, block in enumerate(ranked):
+        if len(selected) == top_k:
+            break
+        if block.block_id in seen:
+            continue
+        seen.add(block.block_id)
+        if not block.visible:
+            if hidden_count == _MAX_HIDDEN_BLOCKS:
+                held_back.append((rank, block))
+                continue
+            hidden_count += 1
+        selected.append((rank, block))
+    selected += held_back[: top_k - len(selected)]
+    return [block for _, block in sorted(selected, key=lambda pair: pair[0])]
+
+
 class SqliteKeywordRetriever:
-    """LIKE による教材キーワード検索（matsuolab/quri の PostgresKeywordSearchTool 互換）"""
+    """LIKE による教材キーワード検索"""
 
     def __init__(self, conn: sqlite3.Connection, *, top_k: int = 5):
         self._conn = conn
@@ -137,49 +177,61 @@ class SqliteKeywordRetriever:
             logger.info("キーワード検索完了: query=%r, 件数=%d", query, 0)
             return []
 
-        params: list[Any] = []
-        like_clauses: list[str] = []
-        for word in words:
-            like_clauses.append("b.content LIKE ? ESCAPE '\\'")
-            params.append(f"%{_escape_like(word)}%")
-
-        where_like = (
-            like_clauses[0] if len(like_clauses) == 1 else "(" + " OR ".join(like_clauses) + ")"
+        content_hits = [f"b.content LIKE ?{i} ESCAPE '\\'" for i in range(1, len(words) + 1)]
+        title_hits = [f"m.title LIKE ?{i} ESCAPE '\\'" for i in range(1, len(words) + 1)]
+        params: list[Any] = [f"%{_escape_like(word)}%" for word in words]
+        hit_columns = ", ".join(
+            f"{content} AS content_hit_{i}, {title} AS title_hit_{i}"
+            for i, (content, title) in enumerate(zip(content_hits, title_hits, strict=True))
         )
-        hit_count_expr = " + ".join(
-            f"CASE WHEN {clause} THEN 1 ELSE 0 END" for clause in like_clauses
-        )
-        # hit_count_expr 内のプレースホルダにも同じ値を渡す
-        params = params + params
-
         sql = f"""
-            SELECT {_BLOCK_COLUMNS}, ({hit_count_expr}) AS hit_count
+            SELECT {_BLOCK_COLUMNS}, {hit_columns}
             FROM blocks b
             INNER JOIN materials m ON m.id = b.material_id
-            WHERE {where_like}
+            WHERE ({" OR ".join(content_hits + title_hits)})
         """
-
         if course_slug:
-            sql += " AND m.course_slug = ?"
             params.append(course_slug)
+            sql += f" AND m.course_slug = ?{len(params)}"
         if lecture_slug:
-            sql += " AND m.lecture_slug = ?"
             params.append(lecture_slug)
-
-        sql += " ORDER BY hit_count DESC, b.rowid DESC LIMIT ?"
-        params.append(self._top_k)
+            sql += f" AND m.lecture_slug = ?{len(params)}"
+        # 同点なら教材の先頭に近いブロックを先にする（概要の表などは先頭にあるため）
+        sql += " ORDER BY b.rowid"
 
         rows = self._conn.execute(sql, params).fetchall()
-        results = [_row_to_block(row, retrieval_source="keyword", score=1.0) for row in rows]
+        scores = self._scores(rows, len(words))
+        ranked = [
+            row
+            for _, row in sorted(
+                zip(scores, rows, strict=True), key=lambda pair: pair[0], reverse=True
+            )
+        ]
+        results = _select_blocks(
+            (_row_to_block(row, retrieval_source="keyword", score=1.0) for row in ranked),
+            self._top_k,
+        )
         logger.info("キーワード検索完了: query=%r, 件数=%d", query, len(results))
         return results
 
+    def _scores(self, rows: list[sqlite3.Row], word_count: int) -> list[float]:
+        """一致した語の珍しさ（IDF）の合計を、行ごとに計算する"""
+        total = self._conn.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
+        weights: list[float] = []
+        for i in range(word_count):
+            matched = sum(1 for row in rows if row[f"content_hit_{i}"] or row[f"title_hit_{i}"])
+            weights.append(math.log(1 + total / matched) if matched else 0.0)
+        return [
+            sum(
+                weight * (row[f"content_hit_{i}"] + _TITLE_WEIGHT * row[f"title_hit_{i}"])
+                for i, weight in enumerate(weights)
+            )
+            for row in rows
+        ]
+
 
 class SqliteVectorRetriever:
-    """総当たりコサイン類似度による教材ベクトル検索
-
-    （matsuolab/quri の S3VectorsMaterialSearchTool 互換、Small-to-Big 込み）
-    """
+    """総当たりコサイン類似度による教材ベクトル検索（Small-to-Big 込み）"""
 
     def __init__(self, conn: sqlite3.Connection, embedder: Embedder, *, top_k: int = 5):
         self._conn = conn
@@ -235,7 +287,7 @@ class SqliteVectorRetriever:
         scored.sort(key=lambda pair: pair[0], reverse=True)
 
         # Small-to-Big: チャンク一致をブロック全文（blocks.content）に展開して返す
-        return [
-            _row_to_block(row, retrieval_source="vector", score=score)
-            for score, row in scored[: self._top_k]
-        ]
+        return _select_blocks(
+            (_row_to_block(row, retrieval_source="vector", score=score) for score, row in scored),
+            self._top_k,
+        )
