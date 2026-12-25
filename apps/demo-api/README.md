@@ -376,6 +376,8 @@ src/infrastructure/
   response_cache.py            # 同じ質問に前の回答を返すチャットエンジン
   retrieval/sqlite_retriever.py  # keyword / vector の Retriever 実装
 scripts/build_index.py         # 索引ビルド CLI
+scripts/eval_rag.py            # 同じ質問で変更の前後を採点して比べる CLI
+scripts/estimate_cost.py       # 評価で測ったトークン数から費用を試算する CLI
 scripts/check_settings.py      # pnpm dev の事前チェック（サーバと同じ設定の読み込みで確かめる）
 ```
 
