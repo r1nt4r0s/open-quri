@@ -164,6 +164,8 @@ async def _run(cases: Sequence[EvalCase], out: Path, interval_s: float, attempts
             quri_trace_file=str(trace_file),
             # 質問の履歴を、ふだん使う chat.sqlite に混ぜない
             chat_db_path=str(Path(tmp) / "chat.sqlite"),
+            # 毎回作り直した回答を採点する
+            response_cache_max_entries=0,
         )
         app = create_app(settings)
         results: list[EvalResult] = []

@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 # API キーを設定で受け取る提供元
@@ -27,6 +28,8 @@ class AgentSettings(BaseSettings):
     # 1 にすると、質問ごとに回答までの流れをターミナルと quri_trace_file（JSONL）に書き出す
     quri_trace: bool = False
     quri_trace_file: str = "data/traces.jsonl"
+    # 同じ質問に前の回答を返すために残す件数。0 なら残さず、毎回 LLM に答えさせる
+    response_cache_max_entries: int = Field(default=0, ge=0)
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 

@@ -43,6 +43,7 @@ PUBLIC_BASE_URL=http://localhost:8001  # 既定値（教材ファイルの配信
 CORS_ORIGINS=http://localhost:5173     # 既定値（learning-app の dev サーバ origin。複数はカンマ区切り）
 QURI_TRACE=1                           # 任意（回答までの流れを書き出す。後述「トレースを読む」）
 QURI_TRACE_FILE=data/traces.jsonl      # 既定値（トレースの書き出し先）
+RESPONSE_CACHE_MAX_ENTRIES=0           # 既定値（同じ質問に前の回答を返すために残す件数。後述「同じ質問に前の回答を返す」）
 
 uv run uvicorn "src.main:create_app" --factory --reload --host 127.0.0.1 --port 8001
 ```
@@ -110,6 +111,16 @@ jq -c 'select((.answer_basis.rejected // []) | length > 0)
 jq -s 'group_by(.versions.system_prompt_sha256)
   | map({prompt: .[0].versions.system_prompt_sha256, count: length})' data/traces.jsonl
 ```
+
+## 同じ質問に前の回答を返す
+
+`RESPONSE_CACHE_MAX_ENTRIES` に 1 以上を設定すると、会話の最初の質問に限り、前に答えた同じ質問には
+LLM も検索も呼ばずに前の回答を返します。値は残す件数で、超えたら使われていないものから捨てます。
+
+- 同じ質問とみなすのは、開いているコース・講義が同じで、全角・半角と空白の違いを除いて文面が一致するときだけです
+- 教材の引用が付かなかった回答と、途中でエラーになった回答は残しません
+- 回答はメモリに置くため、サーバを再起動すると消えます。教材索引やモデルを変えたときに、古い回答は残りません
+- 前の回答を返したときは LLM が動かないため、トレースは書き出されません
 
 ## learning-app との接続
 
@@ -362,6 +373,7 @@ src/infrastructure/
   chunking.py                  # チャンク分割（matsuolab/quri の pipeline のコピー、150/20 トークン）
   embeddings.py                # Embedder Protocol と OpenAI / Gemini / Bedrock 実装
   llm_provider.py              # LLM_PROVIDER ごとのチャットモデルと Embedder の組み立て
+  response_cache.py            # 同じ質問に前の回答を返すチャットエンジン
   retrieval/sqlite_retriever.py  # keyword / vector の Retriever 実装
 scripts/build_index.py         # 索引ビルド CLI
 scripts/check_settings.py      # pnpm dev の事前チェック（サーバと同じ設定の読み込みで確かめる）

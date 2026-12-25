@@ -26,6 +26,7 @@ from src.infrastructure.llm_provider import (
     ensure_llm_credentials,
 )
 from src.infrastructure.repositories.thread_repository import SqliteThreadRepository
+from src.infrastructure.response_cache import CachingChatEngine
 from src.infrastructure.retrieval.sqlite_retriever import (
     SqliteKeywordRetriever,
     SqliteVectorRetriever,
@@ -149,6 +150,11 @@ def create_app(
             tool_factories=[keyword_factory, vector_factory],
             usage_limits=DEFAULT_USAGE_LIMITS,
             trace_sink=trace_log.receive if trace_log is not None else None,
+        )
+
+    if settings.response_cache_max_entries > 0:
+        chat_engine = CachingChatEngine(
+            chat_engine, max_entries=settings.response_cache_max_entries
         )
 
     # アプリケーション層の構築
