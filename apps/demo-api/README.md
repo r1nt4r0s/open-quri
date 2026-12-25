@@ -328,7 +328,8 @@ OpenAI のキーがなくても、Google AI Studio の無料枠の Gemini API �
 AWS の認証情報があれば、OpenAI や Gemini のキーなしで動かせます。
 
 1. `aws sso login` でログインし、環境変数 `AWS_PROFILE` にプロファイル名を設定する。
-   認証情報は boto3 の標準の順で探すので、`.env` には書かない（書いても読まない）
+   認証情報は boto3 の標準の順で探すので、`.env` には書かない（書いても読まない）。
+   Bedrock の API キーを使う場合は、代わりに環境変数 `AWS_BEARER_TOKEN_BEDROCK` に設定する
 2. `apps/demo-api/.env` に次を書く
 
    ```bash
@@ -345,6 +346,12 @@ AWS の認証情報があれば、OpenAI や Gemini のキーなしで動かせ�
 
 必要な IAM の権限は、使うモデルに対する `bedrock:InvokeModel` と
 `bedrock:InvokeModelWithResponseStream` です。
+
+Amazon Nova を選ぶと、次の設定が自動で入ります（`llm_provider.py` の `answer_style`）。
+
+- 本文に混ざる `<thinking>` の部分を、回答から除く
+- 温度を 0 にし、検索の語を訳さないことや質問と同じ言語で答えることを指示に足す
+- 検索したのに根拠を申告しなかったときは、申告だけをもう一度求める（呼び出しが 1 回増える）
 
 ## 教材の差し替え
 
