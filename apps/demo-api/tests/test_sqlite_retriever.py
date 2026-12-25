@@ -1,5 +1,6 @@
 """SqliteKeywordRetriever / SqliteVectorRetriever のテスト"""
 
+import asyncio
 import sqlite3
 from pathlib import Path
 
@@ -232,3 +233,14 @@ class TestEnsureIndexEmbeddingModel:
 
         with pytest.raises(IndexEmbeddingModelMismatchError):
             ensure_index_embedding_model(index_conn, other_dimensions)
+
+
+async def test_同時に走った検索の結果が互いに混ざらない(index_conn: sqlite3.Connection) -> None:
+    """モデルが 1 回の応答で検索を 2 つ呼ぶと、同じ接続に別のスレッドから同時に問い合わせる"""
+    retriever = SqliteKeywordRetriever(index_conn)
+    queries = ["パーセプトロン 学習率", "ベイズ 確率"]
+    expected = [await retriever.search(query) for query in queries]
+
+    for _ in range(100):
+        results = await asyncio.gather(*(retriever.search(query) for query in queries * 4))
+        assert results == expected * 4

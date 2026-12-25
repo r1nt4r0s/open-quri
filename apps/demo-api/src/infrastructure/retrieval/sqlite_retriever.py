@@ -18,8 +18,9 @@ import math
 import re
 import shlex
 import sqlite3
+import threading
 from array import array
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import UUID
 
@@ -99,6 +100,16 @@ def _cosine_similarity(query: list[float], target: array) -> float:
     if q_norm == 0.0 or t_norm == 0.0:
         return 0.0
     return dot / ((q_norm**0.5) * (t_norm**0.5))
+
+
+# モデルが検索を 2 つ同時に呼ぶと、別のスレッドから同じ接続に問い合わせる。
+# 1 本の接続では結果が混ざるため、読み終わるまで順番に使う
+_index_lock = threading.Lock()
+
+
+def _fetch_all(conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+    with _index_lock:
+        return conn.execute(sql, params).fetchall()
 
 
 _BLOCK_COLUMNS = """
@@ -205,7 +216,7 @@ class SqliteKeywordRetriever:
         # 同点なら教材の先頭に近いブロックを先にする（概要の表などは先頭にあるため）
         sql += " ORDER BY b.rowid"
 
-        rows = self._conn.execute(sql, params).fetchall()
+        rows = _fetch_all(self._conn, sql, params)
         scores = self._scores(rows, len(words))
         ranked = [
             row
@@ -222,7 +233,7 @@ class SqliteKeywordRetriever:
 
     def _scores(self, rows: list[sqlite3.Row], word_count: int) -> list[float]:
         """一致した語の珍しさ（IDF）を、本文と資料名のそれぞれで合計する"""
-        total = self._conn.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
+        total = _fetch_all(self._conn, "SELECT COUNT(*) FROM blocks")[0][0]
         weights: list[float] = []
         for i in range(word_count):
             matched = sum(1 for row in rows if row[f"content_hit_{i}"] or row[f"title_hit_{i}"])
@@ -290,7 +301,7 @@ class SqliteVectorRetriever:
 
         # (並べ方に使う値, 類似度, 行)
         scored: list[tuple[float, float, sqlite3.Row]] = []
-        for row in self._conn.execute(sql, params):
+        for row in _fetch_all(self._conn, sql, params):
             score = _cosine_similarity(embedding, _blob_to_embedding(row["embedding"]))
             asked = not asked_lectures.isdisjoint(_lecture_numbers(row["title"]))
             scored.append((score + (_LECTURE_NUMBER_BONUS if asked else 0.0), score, row))
