@@ -11,9 +11,11 @@ from uuid import UUID
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import AgentRunError
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelMessage,
     ModelRequest,
     ModelResponse,
     PartDeltaEvent,
@@ -120,6 +122,46 @@ class _CitationMarkerFilter:
                 remaining = remaining[end + len(_CITATION_MARKER_END) :]
                 self._buffering = False
         return "".join(output)
+
+
+class _ThinkingTagFilter:
+    """Amazon Nova などが本文に混ぜる、思考のタグで囲まれた文章を除く。
+
+    タグは複数の delta に分かれて届くため、タグの書き出しかもしれない末尾は次の delta まで保留する。
+    """
+
+    def __init__(self, tags: tuple[str, str]) -> None:
+        self._start, self._end = tags
+        self._thinking = False
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str:
+        output: list[str] = []
+        remaining = self._pending + chunk
+        self._pending = ""
+        while remaining:
+            tag = self._end if self._thinking else self._start
+            before, found, after = remaining.partition(tag)
+            if not found:
+                held = next(
+                    (n for n in range(len(tag) - 1, 0, -1) if remaining.endswith(tag[:n])), 0
+                )
+                before = remaining[: len(remaining) - held]
+                self._pending = remaining[len(remaining) - held :]
+            if not self._thinking:
+                output.append(before)
+            if not found:
+                break
+            self._thinking = not self._thinking
+            remaining = after
+        return "".join(output)
+
+    def finish(self) -> str:
+        """文章の終わりで、タグにならなかった保留分を返す。次の文章は思考の外から始める"""
+        rest = "" if self._thinking else self._pending
+        self._thinking = False
+        self._pending = ""
+        return rest
 
 
 async def record_answer_basis(
@@ -296,6 +338,8 @@ class PydanticAIChatEngine:
         capabilities: Sequence[AbstractCapability[Any]] = (),
         figure_kinds_enabled: bool = False,
         trace_sink: TraceSink | None = None,
+        thinking_tags: tuple[str, str] | None = None,
+        ask_missing_basis: bool = False,
     ):
         """
         Args:
@@ -308,6 +352,10 @@ class PydanticAIChatEngine:
                 （デスクトップ版のスライド）。figures_enabled=True のときは、指定しなくても読み込める
             trace_sink: 1 回の質問を答え終えるたびに、回答までの流れの記録を受け取る関数。
                 None なら記録を組み立てない
+            thinking_tags: モデルが思考を本文に混ぜるときの、開始と終了のタグ。囲まれた文章は回答に出さない。
+                タグの例を答えられるように、混ぜないモデルでは指定しない
+            ask_missing_basis: 検索したのに根拠を申告せずに答え終えたとき、申告だけをもう一度求める。
+                申告を忘れやすいモデルで、引用が出ないことを防ぐ（呼び出しが 1 回増える）
         """
         self._model = model
         self._tool_factories = tool_factories
@@ -318,6 +366,8 @@ class PydanticAIChatEngine:
         self._extra_instructions = extra_instructions
         self._capabilities = tuple(capabilities)
         self._trace_sink = trace_sink
+        self._thinking_tags = thinking_tags
+        self._ask_missing_basis = ask_missing_basis
         self._run_limits = usage_limits or DEFAULT_USAGE_LIMITS
         if figures_enabled or figure_kinds_enabled:
             load_limits = FigureLoadLimits(self._run_limits)
@@ -374,7 +424,25 @@ class PydanticAIChatEngine:
         pending_reasoning_id: str | None = None
         collected_reasoning: dict[str, list[str]] = {}
         emitted_text_length = 0
+        # 申告のツールの前後に分かれて書かれた文章も、画面に出るとおりに記録する
+        visible_text: list[str] = []
         citation_marker_filter = _CitationMarkerFilter()
+        thinking_filter = _ThinkingTagFilter(self._thinking_tags) if self._thinking_tags else None
+
+        def _visible(raw: str) -> str:
+            """モデルの文章から、画面に出さない部分を除く"""
+            text = citation_marker_filter.feed(raw)
+            if thinking_filter is not None:
+                text = thinking_filter.feed(text)
+            visible_text.append(text)
+            return text
+
+        def _held_text() -> str:
+            """文章の終わりで、思考のタグかどうかを待っていた末尾を返す"""
+            text = thinking_filter.finish() if thinking_filter is not None else ""
+            visible_text.append(text)
+            return text
+
         # 図を書かせるときは、回答の図を出す前に見直す（quri#2041 の ADR）
         review_usage = RunUsage()
         figure_blocks = (
@@ -412,15 +480,18 @@ class PydanticAIChatEngine:
                             collected_reasoning[pending_reasoning_id].append(delta.content_delta)
                     case PartStartEvent(part=TextPart() as part) if part.content:
                         emitted_text_length += len(part.content)
-                        filtered = citation_marker_filter.feed(part.content)
+                        filtered = _visible(part.content)
                         if filtered:
                             await event_queue.put(TextDelta(content=filtered))
                     case PartDeltaEvent(delta=TextPartDelta() as delta):
                         if delta.content_delta:
                             emitted_text_length += len(delta.content_delta)
-                            filtered = citation_marker_filter.feed(delta.content_delta)
+                            filtered = _visible(delta.content_delta)
                             if filtered:
                                 await event_queue.put(TextDelta(content=filtered))
+                    case PartEndEvent(part=TextPart()):
+                        if held := _held_text():
+                            await event_queue.put(TextDelta(content=held))
                     case PartStartEvent(part=ToolCallPart() as part) if (
                         part.tool_name in self._visible_tools
                     ):
@@ -531,6 +602,9 @@ class PydanticAIChatEngine:
 
         result = await run_task
         final_text: str = result.output
+        basis_usage = RunUsage()
+        if self._ask_missing_basis and deps.used_block_ids is None and deps.collected_blocks:
+            await self._ask_answer_basis(result.all_messages(), deps, basis_usage)
         answer_basis_declared = deps.used_block_ids is not None
         answer_basis_block_count = (
             len(deps.used_block_ids) if deps.used_block_ids is not None else 0
@@ -549,7 +623,7 @@ class PydanticAIChatEngine:
 
         # TextPartDelta が emit されなかった場合（TestModel等）のフォールバック
         if emitted_text_length < len(final_text):
-            filtered_tail = citation_marker_filter.feed(final_text[emitted_text_length:])
+            filtered_tail = _visible(final_text[emitted_text_length:]) + _held_text()
             if filtered_tail and figure_blocks is not None:
                 async for event in figure_blocks.feed(filtered_tail):
                     yield event
@@ -568,8 +642,10 @@ class PydanticAIChatEngine:
 
         usage = result.usage
         token_usage = TokenUsage(
-            input_tokens=usage.input_tokens + review_usage.input_tokens,
-            output_tokens=usage.output_tokens + review_usage.output_tokens,
+            input_tokens=usage.input_tokens + review_usage.input_tokens + basis_usage.input_tokens,
+            output_tokens=usage.output_tokens
+            + review_usage.output_tokens
+            + basis_usage.output_tokens,
         )
         if self._trace_sink is not None:
             self._trace_sink(
@@ -582,13 +658,28 @@ class PydanticAIChatEngine:
                     messages=result.new_messages(),
                     state=deps,
                     cited_blocks=cited_blocks,
-                    answer=final_text,
+                    answer="".join(visible_text),
                     input_tokens=token_usage.input_tokens,
                     output_tokens=token_usage.output_tokens,
                     answer_basis_tool_name=_ANSWER_BASIS_TOOL_NAME,
                 )
             )
         yield token_usage
+
+    async def _ask_answer_basis(
+        self, messages: Sequence[ModelMessage], deps: AgentRunState, usage: RunUsage
+    ) -> None:
+        """答え終えた会話を渡し、根拠の申告だけをさせる。取れなければ引用なしのまま続ける"""
+        agent = Agent(self._model, deps_type=AgentRunState, output_type=record_answer_basis)
+        try:
+            await agent.run(
+                "Record the basis of the answer you just gave.",
+                deps=deps,
+                message_history=messages,
+                usage=usage,
+            )
+        except AgentRunError:
+            logger.warning("回答の根拠を取り直せませんでした", exc_info=True)
 
     @staticmethod
     def _build_system_prompt(

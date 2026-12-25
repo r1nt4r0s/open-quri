@@ -4,10 +4,13 @@
 """
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from uuid import UUID
 
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 
 from quri_chat_core.domain.retrieval import RetrievedBlock
@@ -62,6 +65,7 @@ async def _answer(
     retrievers: dict[RetrievalToolName, list[RetrievedBlock]],
     question: str = "ニューラルネットワークとは？",
     extra_instructions: str | None = None,
+    ask_missing_basis: bool = False,
 ) -> TraceRecord:
     """エンジンに 1 回答えさせ、trace_sink に渡った記録を返す"""
     records: list[TraceRecord] = []
@@ -76,6 +80,7 @@ async def _answer(
         usage_limits=DEFAULT_USAGE_LIMITS,
         extra_instructions=extra_instructions,
         trace_sink=records.append,
+        ask_missing_basis=ask_missing_basis,
     )
 
     async for _ in engine.stream_response(question, ()):
@@ -267,3 +272,92 @@ class TestSystemPrompt:
         )
 
         assert before.system_prompt_sha256 != after.system_prompt_sha256
+
+
+async def test_根拠の申告より前に書いた文章も回答として記録する() -> None:
+    """画面には申告の前後の文章がどちらも出るため、記録も同じにする"""
+
+    async def stream(
+        messages: list[ModelMessage],
+        info: AgentInfo,  # noqa: ARG001 -- FunctionModel の呼び出しの形
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        if len(messages) == 1:
+            yield "答えは 10 問です。"
+            yield {
+                1: DeltaToolCall(
+                    name="record_answer_basis",
+                    json_args='{"answer_type": "general_knowledge", "used_block_ids": []}',
+                )
+            }
+        else:
+            yield "以上です。"
+
+    record = await _answer(FunctionModel(stream_function=stream), retrievers={})
+
+    assert record.answer == "答えは 10 問です。以上です。"
+
+
+def _forgetful_model(requests: list[AgentInfo], *, declares_when_asked: bool = True) -> Model:
+    """検索して答えるが、根拠は尋ねられるまで申告しないモデル"""
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        requests.append(info)
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name="keyword_search", json_args='{"query": "基礎"}')}
+        else:
+            yield "教材に基づく回答です。"
+
+    def declare(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # noqa: ARG001
+        requests.append(info)
+        if not declares_when_asked:
+            raise ModelHTTPError(status_code=503, model_name="test")
+        args = {"answer_type": "grounded", "used_block_ids": [str(VISIBLE_ID)]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    return FunctionModel(function=declare, stream_function=stream)
+
+
+class TestAskMissingBasis:
+    async def test_検索したのに申告がなければ申告だけを尋ねて引用に出す(self) -> None:
+        requests: list[AgentInfo] = []
+
+        record = await _answer(
+            _forgetful_model(requests),
+            retrievers={"keyword_search": [_make_block()]},
+            ask_missing_basis=True,
+        )
+
+        assert len(requests) == 3
+        assert [c.block_id for c in record.citations] == [VISIBLE_ID]
+        assert record.answer == "教材に基づく回答です。"
+
+    async def test_既定では尋ねず引用を出さない(self) -> None:
+        requests: list[AgentInfo] = []
+
+        record = await _answer(
+            _forgetful_model(requests), retrievers={"keyword_search": [_make_block()]}
+        )
+
+        assert len(requests) == 2
+        assert record.citations == ()
+
+    async def test_検索で何も見つかっていなければ尋ねない(self) -> None:
+        requests: list[AgentInfo] = []
+
+        await _answer(
+            _forgetful_model(requests), retrievers={"keyword_search": []}, ask_missing_basis=True
+        )
+
+        assert len(requests) == 2
+
+    async def test_申告を取れなくても回答は返す(self) -> None:
+        record = await _answer(
+            _forgetful_model([], declares_when_asked=False),
+            retrievers={"keyword_search": [_make_block()]},
+            ask_missing_basis=True,
+        )
+
+        assert record.answer == "教材に基づく回答です。"
+        assert record.citations == ()

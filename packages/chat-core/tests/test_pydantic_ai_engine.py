@@ -134,6 +134,8 @@ def _make_engine(
     engine._extra_instructions = None
     engine._capabilities = ()
     engine._trace_sink = None
+    engine._thinking_tags = None
+    engine._ask_missing_basis = False
     return engine
 
 
@@ -162,6 +164,8 @@ def _make_scripted_engine(
     engine._extra_instructions = None
     engine._capabilities = ()
     engine._trace_sink = None
+    engine._thinking_tags = None
+    engine._ask_missing_basis = False
     return engine
 
 
@@ -1226,6 +1230,47 @@ class TestStreamResponseWithToolFactories:
         full_text = "".join(e.content for e in events if isinstance(e, TextDelta))
         assert full_text == "テストの回答です。"
         assert "cite" not in full_text
+
+    @pytest.mark.parametrize(
+        ("chunks", "expected"),
+        [
+            pytest.param(
+                ["<thinking", ">", "検索する", ".</", "thinking", ">\n", "答えです"],
+                "\n答えです",
+                id="タグが細切れで届く",
+            ),
+            pytest.param(
+                ["答えです", "<thinking>記録した</thinking>", "。"], "答えです。", id="回答の後"
+            ),
+            pytest.param(["a <", " b と <th> と <"], "a < b と <th> と <", id="似た文字は残す"),
+        ],
+    )
+    async def test_思考のタグで囲まれた文章は回答に出さない(
+        self, chunks: list[str], expected: str
+    ) -> None:
+        async def streaming_text(
+            _messages: list[ModelMessage], _info: AgentInfo
+        ) -> AsyncIterator[str]:
+            for chunk in chunks:
+                yield chunk
+
+        engine = PydanticAIChatEngine(
+            model=FunctionModel(stream_function=streaming_text),
+            thinking_tags=("<thinking>", "</thinking>"),
+        )
+
+        events = [event async for event in engine.stream_response("質問", (), resolved_scope=None)]
+
+        assert "".join(e.content for e in events if isinstance(e, TextDelta)) == expected
+
+    async def test_思考のタグを指定しなければタグを含む文章をそのまま出す(self) -> None:
+        """プロンプトの書き方を尋ねる質問では、回答にタグの例が入る"""
+        text = "`<thinking>考え</thinking>` と書かせます"
+        engine = _make_engine(result_text=text)
+
+        events = [event async for event in engine.stream_response("質問", (), resolved_scope=None)]
+
+        assert "".join(e.content for e in events if isinstance(e, TextDelta)) == text
 
     async def test_text_without_citation_marker_is_unaffected(self) -> None:
         """マーカーを含まない通常の応答(従来モデル相当)はそのまま emit される(回帰なし)。"""
