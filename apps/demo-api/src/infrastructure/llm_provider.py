@@ -5,7 +5,7 @@
 """
 
 import os
-from typing import Any, Protocol
+from typing import Any, Protocol, TypedDict
 
 import boto3
 from google import genai
@@ -14,6 +14,7 @@ from pydantic_ai.models.bedrock import BedrockConverseModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.bedrock import BedrockProvider
 from pydantic_ai.providers.google import GoogleProvider
+from pydantic_ai.settings import ModelSettings
 from quri_chat_core.domain.model_policy import ModelPolicy
 from quri_chat_core.infrastructure.agent_factory import create_openai_model
 from quri_chat_core.infrastructure.config import OpenAICredentials, build_async_openai_client
@@ -25,6 +26,46 @@ from src.infrastructure.embeddings import (
     GeminiEmbedder,
     OpenAIEmbedder,
 )
+
+# Nova は、検索せずに答える、日本語の質問を英語に訳して検索や回答をする、申告の JSON を本文に書く、
+# 根拠の申告の後に「記録しました」とだけ書く、という崩れ方をする
+NOVA_INSTRUCTIONS = (
+    "Follow these steps for every question:\n"
+    "1. Call a search tool first, even when the question is about schedules, deadlines, rules or "
+    "commands. Write search keywords in the language of the user's message, and keep lecture "
+    "numbers exactly as written (e.g. 第3回). Never translate them.\n"
+    "2. Call record_answer_basis as a tool call before writing any answer, with the block_id "
+    "values copied exactly from the search results. Never write its name, arguments or JSON in "
+    "the response text.\n"
+    "3. After that tool returns, write the complete answer to the user's question, including the "
+    "commands, file names, settings and numbers found in the materials. Never reply only that the "
+    "basis was recorded, and never mention the tools.\n"
+    "Write the answer in the language of the user's message: a Japanese question always gets a "
+    "Japanese answer. Use plain Markdown without wrapping it in XML tags."
+)
+
+
+class AnswerStyle(TypedDict, total=False):
+    """モデルの癖に合わせて PydanticAIChatEngine に足す引数"""
+
+    thinking_tags: tuple[str, str]
+    extra_instructions: str
+    ask_missing_basis: bool
+
+
+def _is_nova(model_name: str) -> bool:
+    return "amazon.nova-" in model_name
+
+
+def answer_style(model_name: str) -> AnswerStyle:
+    """モデルの癖に合わせた引数を返す。癖のないモデルでは空を返す"""
+    if not _is_nova(model_name):
+        return {}
+    return {
+        "thinking_tags": ("<thinking>", "</thinking>"),
+        "extra_instructions": NOVA_INSTRUCTIONS,
+        "ask_missing_basis": True,
+    }
 
 
 class LlmProvider(Protocol):
@@ -74,7 +115,9 @@ class BedrockLlmProvider:
 
     def create_chat_model(self, model_name: str) -> Model:
         return BedrockConverseModel(
-            model_name, provider=BedrockProvider(bedrock_client=self._client)
+            model_name,
+            provider=BedrockProvider(bedrock_client=self._client),
+            settings=ModelSettings(temperature=0.0) if _is_nova(model_name) else None,
         )
 
     def create_embedder(self) -> Embedder:

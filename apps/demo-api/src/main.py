@@ -22,6 +22,7 @@ from src.infrastructure.chat_db import init_chat_db
 from src.infrastructure.index_db import connect_index, ensure_index_embedding_model
 from src.infrastructure.llm_provider import (
     LlmProvider,
+    answer_style,
     create_llm_provider,
     ensure_llm_credentials,
 )
@@ -150,6 +151,7 @@ def create_app(
             tool_factories=[keyword_factory, vector_factory],
             usage_limits=DEFAULT_USAGE_LIMITS,
             trace_sink=trace_log.receive if trace_log is not None else None,
+            **answer_style(settings.answer_agent_model_name),
         )
 
     if settings.response_cache_max_entries > 0:

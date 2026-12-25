@@ -7,7 +7,12 @@ from pydantic_ai.models.openai import OpenAIResponsesModel
 
 from src.config import AgentSettings
 from src.infrastructure.embeddings import BedrockEmbedder, GeminiEmbedder, OpenAIEmbedder
-from src.infrastructure.llm_provider import create_llm_provider, ensure_llm_credentials
+from src.infrastructure.llm_provider import (
+    NOVA_INSTRUCTIONS,
+    answer_style,
+    create_llm_provider,
+    ensure_llm_credentials,
+)
 
 
 class TestCreateLlmProvider:
@@ -51,6 +56,32 @@ class TestCreateLlmProvider:
 
         assert isinstance(model, BedrockConverseModel)
         assert model.client.meta.region_name == "ap-northeast-1"
+
+    @pytest.mark.parametrize(
+        ("model_name", "temperature"),
+        [("us.amazon.nova-lite-v1:0", 0.0), ("us.anthropic.claude-haiku-4-5-20251001-v1:0", None)],
+    )
+    def test_Novaだけツールの引数を崩さないよう温度を0にする(
+        self, model_name: str, temperature: float | None
+    ) -> None:
+        provider = create_llm_provider(AgentSettings(llm_provider="bedrock"))
+
+        settings = provider.create_chat_model(model_name).settings or {}
+
+        assert settings.get("temperature") == temperature
+
+
+class TestAnswerStyle:
+    def test_Novaでは思考のタグを除き答え方の指示と根拠の取り直しを足す(self) -> None:
+        assert answer_style("us.amazon.nova-micro-v1:0") == {
+            "thinking_tags": ("<thinking>", "</thinking>"),
+            "extra_instructions": NOVA_INSTRUCTIONS,
+            "ask_missing_basis": True,
+        }
+
+    @pytest.mark.parametrize("model_name", ["gpt-5.4", "gemini-3.5-flash-lite"])
+    def test_ほかのモデルでは何も変えない(self, model_name: str) -> None:
+        assert answer_style(model_name) == {}
 
 
 class TestEnsureLlmCredentials:
