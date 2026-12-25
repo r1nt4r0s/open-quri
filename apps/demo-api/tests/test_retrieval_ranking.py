@@ -122,6 +122,41 @@ class TestVisibleFirst:
         assert [r.visible for r in results].count(True) == 2
 
 
+class TestVectorLectureNumber:
+    async def test_意味が近くても別の回の教材より質問した回の教材を先にする(
+        self, build_conn: BuildConn
+    ) -> None:
+        base = "宿題の実装では、演習で作ったツールに機能を足し、動作を確かめてから提出するために"
+        conn = await build_conn(
+            [
+                ("第3回_宿題資料", base + "ファイルを直す。", True),
+                ("第8回_宿題資料", base + "関数を直す。", True),
+            ]
+        )
+
+        results = await SqliteVectorRetriever(conn, FakeEmbedder()).search(
+            f"第 8 回 {base}ファイルを直す。"
+        )
+
+        assert results[0].title == "第8回_宿題資料"
+
+    async def test_回の番号が同じだけで内容の遠い教材は先にしない(
+        self, build_conn: BuildConn
+    ) -> None:
+        conn = await build_conn(
+            [
+                ("第8回_付録", "recipe for baking bread and butter cookies", True),
+                ("最終課題", "提出の締切と提出物の一覧を示す", True),
+            ]
+        )
+
+        results = await SqliteVectorRetriever(conn, FakeEmbedder()).search(
+            "第8回で聞いた提出の締切と提出物の一覧"
+        )
+
+        assert results[0].title == "最終課題"
+
+
 class TestVectorDeduplication:
     async def test_同じブロックの複数のチャンクが一致しても1件にまとめる(
         self, build_conn: BuildConn

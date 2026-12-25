@@ -6,7 +6,7 @@ matsuolab/quri の検索ツールの挙動仕様をもとに、並べ方を変�
   並び順は一致した語の数ではなく、語の珍しさの合計で決め、資料名の一致も数える。
   教材の本文には回の番号が書かれていないことが多く、本文だけでは目当ての回を選べないため。
 - vector 検索: 総当たりコサイン類似度。チャンク一致をブロック全文に展開し（Small-to-Big）、
-  同じブロックは 1 件にまとめる。
+  同じブロックは 1 件にまとめる。質問と資料名の回の番号が一致した教材を優先する。
 - visible でない教材は結果から除かず、件数を抑える（`_select_blocks`）。出典表示の境界は
   エンジン側（matsuolab/quri の infra/CLAUDE.md "Chat RAG: visible Semantics" 参照）。
 - scope ヒット 0 件でも scope なしで再検索しない（認可境界を越えた漏洩を防ぐポリシー）。
@@ -40,6 +40,10 @@ _MAX_HIDDEN_BLOCKS = 1
 
 _LECTURE_NUMBER = re.compile(r"(第\s*\d+\s*回)")
 
+# 質問と資料名の回の番号が一致した教材の類似度に足す値。本文の埋め込みには回の番号が
+# 入らないため、内容の似た別の回に負ける。内容のかけ離れた教材を上げない大きさにとどめる
+_LECTURE_NUMBER_BONUS = 0.1
+
 
 def _tokenize(query: str) -> list[str]:
     """クエリ文字列をトークンに分解する。
@@ -58,6 +62,11 @@ def _tokenize(query: str) -> list[str]:
         raw = query.split()
     tokens = [part.strip() for t in raw for part in _LECTURE_NUMBER.split(t)]
     return list(dict.fromkeys(t for t in tokens if t))[:_MAX_WORDS]
+
+
+def _lecture_numbers(text: str) -> set[int]:
+    """文中の「第N回」の N を集める"""
+    return {int(re.sub(r"\D", "", number)) for number in _LECTURE_NUMBER.findall(text)}
 
 
 def _escape_like(token: str) -> str:
@@ -252,13 +261,16 @@ class SqliteVectorRetriever:
             self._top_k,
         )
         embedding = await self._embedder.embed(query)
-        results = await asyncio.to_thread(self._search_sync, embedding, course_slug, lecture_slug)
+        results = await asyncio.to_thread(
+            self._search_sync, embedding, _lecture_numbers(query), course_slug, lecture_slug
+        )
         logger.info("RAG 検索完了: returned=%d", len(results))
         return results
 
     def _search_sync(
         self,
         embedding: list[float],
+        asked_lectures: set[int],
         course_slug: str | None,
         lecture_slug: str | None,
     ) -> list[RetrievedBlock]:
@@ -279,15 +291,20 @@ class SqliteVectorRetriever:
             sql += " AND m.lecture_slug = ?"
             params.append(lecture_slug)
 
-        scored: list[tuple[float, sqlite3.Row]] = []
+        # (並べ方に使う値, 類似度, 行)
+        scored: list[tuple[float, float, sqlite3.Row]] = []
         for row in self._conn.execute(sql, params):
             score = _cosine_similarity(embedding, _blob_to_embedding(row["embedding"]))
-            scored.append((score, row))
+            asked = not asked_lectures.isdisjoint(_lecture_numbers(row["title"]))
+            scored.append((score + (_LECTURE_NUMBER_BONUS if asked else 0.0), score, row))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
 
         # Small-to-Big: チャンク一致をブロック全文（blocks.content）に展開して返す
         return _select_blocks(
-            (_row_to_block(row, retrieval_source="vector", score=score) for score, row in scored),
+            (
+                _row_to_block(row, retrieval_source="vector", score=score)
+                for _, score, row in scored
+            ),
             self._top_k,
         )
