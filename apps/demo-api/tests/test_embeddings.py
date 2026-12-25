@@ -1,16 +1,25 @@
-"""Gemini の埋め込み（GeminiEmbedder）のテスト
+"""Gemini と Bedrock の埋め込み（GeminiEmbedder / BedrockEmbedder）のテスト
 
-google-genai の SDK はそのまま使い、HTTP だけを差し替えて、Gemini API に送る内容と
+それぞれの SDK はそのまま使い、HTTP だけを差し替えて、API に送る内容と
 返ってきた埋め込みの扱いを確かめる。
 """
 
 import json
+from io import BytesIO
 
+import boto3
 import httpx
+from botocore.response import StreamingBody
+from botocore.stub import Stubber
 from google import genai
 from google.genai import types
 
-from src.infrastructure.embeddings import GEMINI_EMBEDDING_MODEL, GeminiEmbedder
+from src.infrastructure.embeddings import (
+    BEDROCK_EMBEDDING_MODEL,
+    GEMINI_EMBEDDING_MODEL,
+    BedrockEmbedder,
+    GeminiEmbedder,
+)
 
 _BATCH_EMBED_PATH = f"/v1beta/models/{GEMINI_EMBEDDING_MODEL.name}:batchEmbedContents"
 
@@ -73,3 +82,45 @@ class TestGeminiEmbedder:
 
         assert embedder.model == GEMINI_EMBEDDING_MODEL
         assert GEMINI_EMBEDDING_MODEL.name == "gemini-embedding-001"
+
+
+def _expect_titan(stubber: Stubber, text: str, embedding: list[float]) -> None:
+    """Titan の埋め込みの呼び出しを 1 回ぶん用意する。入力が違えば Stubber が例外を出す"""
+    body = json.dumps({"embedding": embedding}).encode()
+    stubber.add_response(
+        "invoke_model",
+        {"body": StreamingBody(BytesIO(body), len(body)), "contentType": "application/json"},
+        {
+            "modelId": BEDROCK_EMBEDDING_MODEL.name,
+            "body": json.dumps(
+                {
+                    "inputText": text,
+                    "dimensions": BEDROCK_EMBEDDING_MODEL.dimensions,
+                    "normalize": True,
+                }
+            ),
+        },
+    )
+
+
+class TestBedrockEmbedder:
+    async def test_質問を次元数を指定してTitanで埋め込む(self) -> None:
+        client = boto3.client("bedrock-runtime", region_name="us-east-1")
+        with Stubber(client) as stubber:
+            _expect_titan(stubber, "パーセプトロンとは", [0.6, 0.8])
+
+            vector = await BedrockEmbedder(client).embed("パーセプトロンとは")
+
+            assert vector == [0.6, 0.8]
+            stubber.assert_no_pending_responses()
+
+    async def test_教材のチャンクは1件ずつ呼び出し入力順に返す(self) -> None:
+        client = boto3.client("bedrock-runtime", region_name="us-east-1")
+        with Stubber(client) as stubber:
+            _expect_titan(stubber, "一つ目", [1.0])
+            _expect_titan(stubber, "二つ目", [2.0])
+
+            vectors = await BedrockEmbedder(client).embed_batch(["一つ目", "二つ目"])
+
+            assert vectors == [[1.0], [2.0]]
+            stubber.assert_no_pending_responses()

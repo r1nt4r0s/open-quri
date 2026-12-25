@@ -2,10 +2,13 @@
 
 OpenAIEmbedder は matsuolab/quri の `infra/s3_vectors/helpers.py` の embed_text と同じモデル・
 呼び出しをローカル用に切り出したもの。GeminiEmbedder は、Gemini API の無料枠だけで
-demo-api を動かすためのもの。どちらもクエリ埋め込みは利用者自身の API キーで生成する。
+demo-api を動かすためのもの。BedrockEmbedder は AWS の認証情報だけで動かすためのもの。
+どれもクエリ埋め込みは利用者自身の API キーか認証情報で生成する。
 """
 
-from typing import Literal, Protocol
+import asyncio
+import json
+from typing import Any, Literal, Protocol
 
 from google import genai
 from google.genai import types
@@ -16,6 +19,7 @@ from src.infrastructure.index_db import EmbeddingModel
 OPENAI_EMBEDDING_MODEL = EmbeddingModel(name="text-embedding-3-large", dimensions=3072)
 # 総当たりのコサイン類似度を Python で計算するため、既定の 3072 次元より小さい 768 次元にする
 GEMINI_EMBEDDING_MODEL = EmbeddingModel(name="gemini-embedding-001", dimensions=768)
+BEDROCK_EMBEDDING_MODEL = EmbeddingModel(name="amazon.titan-embed-text-v2:0", dimensions=1024)
 
 
 class Embedder(Protocol):
@@ -86,3 +90,30 @@ class GeminiEmbedder:
         if resp.embeddings is None:
             raise ValueError("Gemini API の応答に埋め込みが含まれていません")
         return [list(e.values or []) for e in resp.embeddings]
+
+
+class BedrockEmbedder:
+    """Amazon Bedrock の Titan Text Embeddings V2 による Embedder 実装"""
+
+    model = BEDROCK_EMBEDDING_MODEL
+
+    def __init__(self, client: Any):
+        """client は boto3 の bedrock-runtime クライアント（boto3 が型を提供しないため Any）"""
+        self._client = client
+
+    async def embed(self, text: str) -> list[float]:
+        # boto3 は同期 API のため、イベントループを止めないよう別スレッドで呼ぶ
+        return await asyncio.to_thread(self._invoke, text)
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        # Titan は 1 回の呼び出しで 1 テキストしか受け取らない
+        return [await self.embed(text) for text in texts]
+
+    def _invoke(self, text: str) -> list[float]:
+        resp = self._client.invoke_model(
+            modelId=self.model.name,
+            body=json.dumps(
+                {"inputText": text, "dimensions": self.model.dimensions, "normalize": True}
+            ),
+        )
+        return json.loads(resp["body"].read())["embedding"]

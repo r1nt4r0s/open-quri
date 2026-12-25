@@ -11,10 +11,12 @@ RAG チャットを、単体で動く形で提供します。
 
 - [uv](https://docs.astral.sh/uv/) 0.12.10 以降（`pnpm dev` の事前チェックは `uv run --no-build` で動かす。古い uv では
   チェックが失敗して MSW モックモードで起動するので、`uv self update` で更新する）
-- 次のどちらかの API キー（チャット応答とクエリ埋め込みに使用。各自で用意）
+- 次のいずれかの API キーか認証情報（チャット応答とクエリ埋め込みに使用。各自で用意）
   - OpenAI API キー（`LLM_PROVIDER=openai`。既定）
   - Gemini API キー（`LLM_PROVIDER=gemini`。[Google AI Studio](https://aistudio.google.com/apikey) の無料枠でよい。
     [Gemini（無料枠）で動かす](#gemini無料枠で動かす)を参照）
+  - AWS の認証情報（`LLM_PROVIDER=bedrock`。キーは要らない。
+    [Amazon Bedrock で動かす](#amazon-bedrock-で動かす)を参照）
 
 ## セットアップ
 
@@ -29,9 +31,10 @@ uv sync --all-extras
 
 ```bash
 # .env または環境変数で設定
-LLM_PROVIDER=openai                    # 既定値（openai か gemini。チャット応答とクエリ埋め込みの提供元）
+LLM_PROVIDER=openai                    # 既定値（openai・gemini・bedrock のどれか。チャット応答とクエリ埋め込みの提供元）
 OPENAI_API_KEY=sk-...                  # LLM_PROVIDER=openai のとき必須
 GEMINI_API_KEY=...                     # LLM_PROVIDER=gemini のとき必須
+AWS_REGION=us-east-1                   # 既定値（LLM_PROVIDER=bedrock のとき、Bedrock を呼ぶリージョン）
 ANSWER_AGENT_MODEL_NAME=gpt-5.4        # 必須（LLM_PROVIDER のモデル名。Gemini なら例: gemini-3.5-flash-lite）
 INDEX_DB_PATH=data/index.sqlite        # 既定値
 CHAT_DB_PATH=data/chat.sqlite          # 既定値（gitignore 済み・使い捨て）
@@ -256,6 +259,7 @@ LLM_PROVIDER=gemini GEMINI_API_KEY=... uv run python scripts/build_index.py \
 |---|---|---|
 | `openai`（既定） | `ANSWER_AGENT_MODEL_NAME` の OpenAI モデル | `text-embedding-3-large`（3072 次元） |
 | `gemini` | `ANSWER_AGENT_MODEL_NAME` の Gemini モデル | `gemini-embedding-001`（768 次元） |
+| `bedrock` | `ANSWER_AGENT_MODEL_NAME` の Bedrock モデル | `amazon.titan-embed-text-v2:0`（1024 次元） |
 
 違う場合は、次のようなエラーで起動に失敗します。索引を作ったときと同じ `LLM_PROVIDER` で起動するか、
 いまの `LLM_PROVIDER` で `build_index.py` を実行して索引を作り直してください。
@@ -308,6 +312,29 @@ OpenAI のキーがなくても、Google AI Studio の無料枠の Gemini API �
 - 大きな教材の索引を作ると、埋め込みの上限に達して `build_index.py` が途中で止まることがあります。
   時間をおいて実行し直してください（索引は毎回作り直されます）
 
+## Amazon Bedrock で動かす
+
+AWS の認証情報があれば、OpenAI や Gemini のキーなしで動かせます。
+
+1. `aws sso login` でログインし、環境変数 `AWS_PROFILE` にプロファイル名を設定する。
+   認証情報は boto3 の標準の順で探すので、`.env` には書かない（書いても読まない）
+2. `apps/demo-api/.env` に次を書く
+
+   ```bash
+   LLM_PROVIDER=bedrock
+   AWS_REGION=us-east-1
+   ANSWER_AGENT_MODEL_NAME=us.amazon.nova-lite-v1:0
+   ```
+
+3. Titan の埋め込みで索引を作り直す。OpenAI や Gemini の埋め込みで作った索引は使えない
+
+   ```bash
+   uv run python scripts/build_index.py --materials-dir data/materials --output data/index.sqlite
+   ```
+
+必要な IAM の権限は、使うモデルに対する `bedrock:InvokeModel` と
+`bedrock:InvokeModelWithResponseStream` です。
+
 ## 教材の差し替え
 
 1. 教材ディレクトリの `.txt` / `.md` と `manifest.json` を編集する
@@ -323,7 +350,7 @@ uv run pytest
 uv run ruff check --fix . && uv run ruff format .
 ```
 
-テストはフェイク埋め込みとフェイクの Gemini API を使うため、API キーなしで実行できます。
+テストはフェイク埋め込みとフェイクの Gemini・Bedrock API を使うため、API キーなしで実行できます。
 
 ## 構成
 
@@ -333,7 +360,7 @@ src/infrastructure/
   trace_log.py                 # トレースのターミナル・JSONL への書き出し（QURI_TRACE=1）
   index_builder.py             # manifest + テキスト教材 → 索引生成
   chunking.py                  # チャンク分割（matsuolab/quri の pipeline のコピー、150/20 トークン）
-  embeddings.py                # Embedder Protocol と OpenAI / Gemini 実装
+  embeddings.py                # Embedder Protocol と OpenAI / Gemini / Bedrock 実装
   llm_provider.py              # LLM_PROVIDER ごとのチャットモデルと Embedder の組み立て
   retrieval/sqlite_retriever.py  # keyword / vector の Retriever 実装
 scripts/build_index.py         # 索引ビルド CLI

@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import AgentSettings  # noqa: E402
 from src.infrastructure.index_builder import ManifestError, build_index  # noqa: E402
-from src.infrastructure.llm_provider import create_llm_provider  # noqa: E402
+from src.infrastructure.llm_provider import create_llm_provider, ensure_llm_credentials  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -44,9 +44,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        embedder = create_llm_provider(AgentSettings()).create_embedder()
+        settings = AgentSettings()
+        ensure_llm_credentials(settings)
+        embedder = create_llm_provider(settings).create_embedder()
     except RuntimeError as e:
-        print(f"エラー: {e}\nチャンクの埋め込みの生成に API キーが必要です。", file=sys.stderr)
+        print(
+            f"エラー: {e}\nチャンクの埋め込みの生成に API キーか AWS の認証情報が必要です。",
+            file=sys.stderr,
+        )
         return 1
 
     try:
