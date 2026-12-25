@@ -74,6 +74,21 @@ class TestKeywordRanking:
 
         assert results[0].title == "第5回_宿題資料"
 
+    async def test_ありふれた語が資料名にある教材より検索語がそろう教材を先にする(
+        self, build_conn: BuildConn
+    ) -> None:
+        conn = await build_conn(
+            [
+                ("第3回_宿題資料", "宿題ではツールを作る。", True),
+                ("初回案内", "宿題の締切を示す。", True),
+                ("講義資料", "学習率を扱う。", True),
+            ]
+        )
+
+        results = await SqliteKeywordRetriever(conn).search("宿題 締切")
+
+        assert results[0].title == "初回案内"
+
     async def test_多くの教材に出る語より珍しい語の一致を優先する(
         self, build_conn: BuildConn
     ) -> None:

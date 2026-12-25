@@ -31,9 +31,6 @@ logger = logging.getLogger(__name__)
 
 _MAX_WORDS = 8
 
-# 資料名に一致した語は、本文に 1 回出てくるだけの語より、教材を選ぶ手がかりとして強い
-_TITLE_WEIGHT = 2.0
-
 # 表示できる教材が足りているときに、結果に残す非表示の教材（文字起こしなど）の件数。
 # 引用に出せない教材に枠を使わせず、そこにしか答えがない質問のために 1 件は残す
 _MAX_HIDDEN_BLOCKS = 1
@@ -224,7 +221,7 @@ class SqliteKeywordRetriever:
         return results
 
     def _scores(self, rows: list[sqlite3.Row], word_count: int) -> list[float]:
-        """一致した語の珍しさ（IDF）の合計を、行ごとに計算する"""
+        """一致した語の珍しさ（IDF）を、本文と資料名のそれぞれで合計する"""
         total = self._conn.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
         weights: list[float] = []
         for i in range(word_count):
@@ -232,7 +229,7 @@ class SqliteKeywordRetriever:
             weights.append(math.log(1 + total / matched) if matched else 0.0)
         return [
             sum(
-                weight * (row[f"content_hit_{i}"] + _TITLE_WEIGHT * row[f"title_hit_{i}"])
+                weight * (row[f"content_hit_{i}"] + row[f"title_hit_{i}"])
                 for i, weight in enumerate(weights)
             )
             for row in rows
